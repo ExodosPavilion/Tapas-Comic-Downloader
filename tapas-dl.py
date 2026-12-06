@@ -1,42 +1,44 @@
 #!/bin/env python3
 from pyquery import PyQuery as pq
 from pathlib import Path
+from tqdm import tqdm
+from urllib.parse import urlparse
 import os
+import shutil
 import argparse
 import re
 import requests
 import http.cookiejar
 import sys
 import json
+import time
 
 
 def lead0(num, max):
     return str(num).zfill(len(str(max)))
 
 
-def terminal_size():
-    try:
-        import fcntl
-        import termios
-        import struct
+def urlExt(url):
+    # Image urls now carry a signed token query (with '*' in it), so only look at the path
+    return urlparse(url).path[urlparse(url).path.rindex('.') + 1:]
 
-        th, tw, hp, wp = struct.unpack('HHHH', fcntl.ioctl(0, termios.TIOCGWINSZ, struct.pack('HHHH', 0, 0, 0, 0)))
-    except (IOError, ModuleNotFoundError):
-        th, tw = 80, 200
-    return tw, th
+
+def terminal_size():
+    # Works on windows too (the old fcntl way fell back to 200 columns there, which made every line wrap)
+    size = shutil.get_terminal_size()
+    return size.columns, size.lines
 
 
 def printLine(msg='', noNewLine=False):
+    # One less than the width, so the padding never wraps onto a new line
     terminalWidth = terminal_size()[0]
-    spaces = terminalWidth - len(msg)
+    spaces = max(0, terminalWidth - len(msg) - 1)
 
-    if noNewLine:
-        if args.verbose:
-            print(' ' + msg + (' ' * (spaces - 1)))
-        else:
-            print(msg + (' ' * spaces), end='\r')
+    if noNewLine and not args.verbose:
+        print(msg + (' ' * spaces), end='\r')
     else:
-        print(msg + (' ' * spaces))
+        # tqdm.write prints above any progress bars instead of breaking them
+        tqdm.write(msg + (' ' * spaces))
 
 
 def check_path(path, slash=True, fat=False):
@@ -46,6 +48,27 @@ def check_path(path, slash=True, fat=False):
     if fat:
         evil_chars += ['?', '<', '>', '\\', ':', '*', '|', '"', '^']
     return ''.join([char for char in path if char not in evil_chars])
+
+
+lastRequestTime = 0
+
+def getWithRetry(url, delay=0, retryWaits=(60, 120, 300)):
+    # Tapas blocks everything (403/429) for a while when it gets too many requests too fast
+    # So space the requests out and wait a bit longer each time it blocks us
+    global lastRequestTime
+
+    for retryCount in range(len(retryWaits) + 1):
+        if retryCount > 0:
+            printLine('Tapas is blocking requests ({}), waiting {} seconds before trying again...'.format(response.status_code, retryWaits[retryCount - 1]))
+            time.sleep(retryWaits[retryCount - 1])
+
+        time.sleep(max(0, lastRequestTime + delay - time.time()))
+        lastRequestTime = time.time()
+        response = s.get(url)
+        if response.status_code not in (403, 429):
+            break
+
+    return response
 
 
 def loadDatabase(databaseJsonPath = 'database.json'):
@@ -77,8 +100,19 @@ parser.add_argument('-c', '--cookies', type=str, nargs='?', default="", dest='co
 parser.add_argument('-o', '--output-dir', type=str, nargs='?', default="", dest='baseDir', metavar='PATH',
                     help='Output directory where comics should be placed.\nIf left blank, the script folder will be used.')
 parser.add_argument('-e', '--extra', action="store_true", help='Lets this script know that the helper script (tdl-helper.py) will be affecting it.')
+parser.add_argument('-a', '--after-id', type=int, default=None, dest='afterId', metavar='ID',
+                    help='Only download pages after the page with this id.\nUsed by the helper script, since its cbz files don\'t carry the page id in their name.')
+
+parser.add_argument('-d', '--delay', type=float, default=3, metavar='SECONDS',
+                    help='Seconds between page requests (default: 3).\nTapas blocks you for a while if the requests come too fast.')
 
 args = parser.parse_args()
+
+# Windows doesn't allow these characters in file names at all
+restrictCharacters = args.restrict_characters or os.name == 'nt'
+
+# Set when a page couldn't be downloaded, the next run continues from there
+downloadIncomplete = False
 
 database = {}
 
@@ -105,7 +139,9 @@ if (args.baseDir):
 
 for urlCount, url in enumerate(args.url):
     # check url/name
-    if re.match(r'^https://tapas\.io/series/.+$', url):
+    # (Links without the https:// work too)
+    if re.match(r'^(https?://)?(www\.)?tapas\.io/series/.+$', url, re.IGNORECASE):
+        url = url.split('?')[0].rstrip('/')
         urlName = url[url.rindex('/') + 1:]
     else:
         urlName = url
@@ -113,7 +149,7 @@ for urlCount, url in enumerate(args.url):
     printLine('Loading ' + urlName + '...', True)
 
     # Get comic start page and test if comic exsists
-    pageReqest = s.get('https://tapas.io/series/' + urlName)
+    pageReqest = getWithRetry('https://tapas.io/series/' + urlName, args.delay)
 
     if pageReqest.status_code != 200:
         printLine('Error: Comic "{}" not found\n'.format(urlName))
@@ -133,43 +169,50 @@ for urlCount, url in enumerate(args.url):
         headerSrc = None
 
     data = []
-    page = pq(s.get(f'https://tapas.io/series/{seriesId}/episodes?page=1&sort=OLDEST&max_limit=99999999')  # It's over 9000! But I love that they forgot to limit the max_limit, because that means I don't have to bother with pagination ^^
-              .json()['data']['body'])
-    for episode in page('[data-permalink*="/episode/"]'):
-        data.append({'id': int(episode.attrib['data-permalink'][episode.attrib['data-permalink'].rfind('/') + 1:])})
+    # Tapas now limits max_limit to 20, so go through the episode list page by page
+    episodeListPage = 1
+    while True:
+        episodeList = getWithRetry(f'https://tapas.io/series/{seriesId}/episodes?page={episodeListPage}&sort=OLDEST&max_limit=20', args.delay).json()['data']
+        for episode in episodeList['episodes']:
+            # Locked pages (not free and not unlocked with the cookies) have no images to download
+            data.append({'id': episode['id'], 'title': episode['title'],
+                         'accessible': (episode['free'] or episode['unlocked']) and not episode.get('scheduled', False)})
+        if not episodeList['pagination']['has_next']:
+            break
+        episodeListPage = episodeList['pagination']['page']
 
     printLine('{} [{}] ({} pages):'.format(name, urlName, len(data)))
 
     # Check if folder exsists, if not create it
     printLine('Checking folder...', True)
     # If the user specified a base output directory, prepend that on our folder
-    savePath = check_path('{} [{}]'.format(name, urlName), fat=args.restrict_characters)
+    savePath = check_path('{} [{}]'.format(name, urlName), fat=restrictCharacters)
     if (basePath != ""):
         savePath = os.path.join(basePath, savePath)
         printLine('Full path is: ' + str(savePath))
     if os.path.isdir(savePath) and not args.force:
         printLine('Found directory, only updating (use -f/--force to disable)')
 
-        filesInDir = list(os.scandir(savePath)) # List all the files in the dir
+        lastPageId = None
+        if args.afterId is not None:
+            # The helper script keeps track of where we left off
+            lastPageId = args.afterId
+        else:
+            # The chapter folders carry the page id (after the '#'), page ids grow over time
+            # (Downloads from before the chapter folders have it at the end of every image name instead)
+            pageIds = []
+            for fileInDir in os.scandir(savePath):
+                match = re.search(r'#(\d+)$', fileInDir.name) if fileInDir.is_dir() else re.search(r'#(\d+)\.[^.]+$', fileInDir.name)
+                if match:
+                    pageIds.append(int(match.group(1)))
+            if pageIds:
+                lastPageId = max(pageIds)
 
-        # Get all the file names
-        fileNames = []
-        for fileInDir in filesInDir:
-            fileNames.append(fileInDir.name)
-        # Sort the file names
-        fileNames.sort()
-
-        # Set the offset so new files do not overwrite old ones
-        imgOffset = len(fileNames)
-
-        # If the image offest is not zero
-        if imgOffset > 1:
-            lastFile = fileNames[-1] # Get the last file name used
-            lastPageId = int(lastFile[lastFile.rindex('#') + 1:lastFile.rindex('.')]) # Parse the filename to get what the last pageID was
-
-            # Honestly no idea what's going on here
-            # Best guess is that its going over all the page ids and finding the index that matches the lastPageId value
-            pageOffset = next(i for i, page in enumerate(data) if page['id'] == lastPageId) + 1 
+        if lastPageId is not None:
+            # Find the index after the last downloaded page
+            # If that page is gone from the list, skip every page with a smaller id instead
+            pageOffset = next((i + 1 for i, page in enumerate(data) if page['id'] == lastPageId),
+                              len([page for page in data if page['id'] <= lastPageId]))
 
             # Tuncate the data such that it starts from the pageOffset index
             data = data[pageOffset:]
@@ -181,12 +224,17 @@ for urlCount, url in enumerate(args.url):
             printLine('Creating folder...', True)
 
         pageOffset = 0
-        imgOffset = 0
 
-    if helperScriptActive:
-        printLine()
-        printLine('~~Extra output~~\npageOffset: {}\nimgOffset: {}\nLength of Data: {}'.format(pageOffset, imgOffset, len(data)))
-        printLine()
+    if helperScriptActive and args.verbose:
+        printLine('~~Extra output~~ pageOffset: {}, Length of Data: {}'.format(pageOffset, len(data)))
+
+    # Remove chapters left half downloaded by a run that didn't finish
+    for fileInDir in os.scandir(savePath):
+        if fileInDir.name.endswith('.part'):
+            if fileInDir.is_dir():
+                shutil.rmtree(fileInDir.path)
+            else:
+                os.remove(fileInDir.path)
 
     # Download header
     # Check if the header already exists in the dir
@@ -195,7 +243,7 @@ for urlCount, url in enumerate(args.url):
 
         # Check if/Ensure the page has a header to retrive
         if headerSrc is not None:
-            with open(os.path.join(savePath, '-1 - header.{}'.format(headerSrc[headerSrc.rindex('.') + 1:])), 'wb') as f:
+            with open(os.path.join(savePath, '-1 - header.{}'.format(urlExt(headerSrc))), 'wb') as f:
                 f.write(s.get(headerSrc).content)
 
             printLine('Downloaded header')
@@ -207,71 +255,107 @@ for urlCount, url in enumerate(args.url):
         print('Nothing todo: No pages found or all already downloaded\n')
         continue
 
+    # Check if the remaining data is only locked pages
+    accessiblePages = [pageData for pageData in data if pageData['accessible']]
+    if len(accessiblePages) <= 0:
+        print('Nothing todo: Only locked or unreleased content left\n')
+        continue
+
+    firstPageHtml = pq(getWithRetry(f'https://tapas.io/episode/{accessiblePages[0]["id"]}', args.delay).content)
+
     # Check if the remaing data is simply for content that is coming soon
-    if len(pq(s.get(f'https://tapas.io/episode/{data[0]["id"]}').content)('h1:contains("Coming Soon!")')) > 0:
+    if len(firstPageHtml('h1:contains("Coming Soon!")')) > 0:
         print('Nothing todo: Only unreleased content left\n')
         continue
 
     # Check if series is comic or novel
-    if len(pq(s.get(f'https://tapas.io/episode/{data[0]["id"]}').content)('.content__img.js-lazy')) > 0:
+    # (Uses the first accessible page, a locked page has no images and would look like a novel)
+    if len(firstPageHtml('.content__img.js-lazy')) > 0:
         printLine('Detected comic')
-        # Get images from page from JS api
-        allImgCount = 0
+        # Every chapter gets its own folder, its images are downloaded right after its page is loaded
+        # (The image links expire after about an hour, so collecting all of them first breaks long series)
+        imgCount = 0
+        chapterCount = 0
+        lockedCount = 0
+        accessibleCount = len([pageData for pageData in data if pageData['accessible']])
+        # Progress bars only show up in a terminal (not when the output is piped somewhere)
+        seriesBar = tqdm(total=accessibleCount, desc='Downloading', unit='ch', dynamic_ncols=True, disable=None)
         for pageCount, pageData in enumerate(data):
+
+            # Locked pages have nothing to download, so don't request them
+            if not pageData['accessible']:
+                lockedCount += 1
+                continue
 
             # Test whether the page we have in mind is reachable
-            pageReqest = s.get(f'https://tapas.io/episode/{pageData["id"]}')
+            pageReqest = getWithRetry(f'https://tapas.io/episode/{pageData["id"]}', args.delay)
             if pageReqest.status_code != 200:
-                # This page was unavailable. Let the user know and add a single dummy image entry.
-                # (We will check for this when we go to download images.)
-                printLine('Error: "{}" page {}/{} not found. Page Request yielded: {} (Early Access page?)'.format(urlName, pageCount + pageOffset, len(data) + pageOffset, str(pageReqest.status_code)), True)
+                # Stop here, so no page after this one gets downloaded before it
+                # (the next run continues from this page)
+                printLine('Error: "{}" page {}/{} could not be loaded ({}), stopping here. Run again later to continue.'.format(urlName, pageCount + pageOffset, len(data) + pageOffset, pageReqest.status_code))
+                downloadIncomplete = True
+                break
 
-                pageData['title'] = "PageUnavailable"
-                pageData['imgs'] = []
-                pageData['imgs'].append("PageUnavailable")
+            # The page title comes from the episode list
+            imgs = [pq(img).attr('data-src') for img in pq(pageReqest.content)('.content__img')]
+            if imgs == []:
+                seriesBar.update(1)
+                continue
 
-            else:
-                # If the page did not yield an access error, go ahead an scrape for image entries.
-                pageHtml = pq(s.get(f'https://tapas.io/episode/{pageData["id"]}').content)
+            chapterCount += 1
+            chapterBar = tqdm(total=len(imgs), desc='Ch{}'.format(str(pageCount + pageOffset + 1).zfill(3)), unit='img',
+                              dynamic_ncols=True, leave=False, position=1, disable=None)
 
-                printLine('Downloaded image data from {} images (pages {}/{})...'.format(allImgCount, pageCount + pageOffset, len(data) + pageOffset), True)
-                if helperScriptActive:
-                    printLine()
-                    printLine('~~Extra output~~\nallImgCount: {}\npageCount: {}\npageOffset: {}'.format(allImgCount, pageCount, pageOffset))
-                    printLine()
+            # The chapter is downloaded into a .part folder that only gets its real name once it is complete,
+            # so a chapter is never left half there
+            chapterPath = os.path.join(savePath, check_path('{} - {} - #{}'.format(lead0(pageCount + pageOffset, len(data) + pageOffset), pageData['title'], pageData['id']),
+                                                            fat=restrictCharacters))
+            os.makedirs(chapterPath + '.part', exist_ok=True)
+            pageComplete = True
+            for imgOfPageCount in range(len(imgs)):
+                # An expired image link also gets a 403, so don't wait like for blocking on the first try
+                imgReqest = getWithRetry(imgs[imgOfPageCount], retryWaits=())
 
-                pageData['title'] = pageHtml('.info__title').text()
+                if imgReqest.status_code != 200:
+                    # The image links expire after a while, so get fresh ones from the page and try once more
+                    imgs = [pq(img).attr('data-src') for img in pq(getWithRetry(f'https://tapas.io/episode/{pageData["id"]}', args.delay).content)('.content__img')]
+                    if imgOfPageCount < len(imgs):
+                        imgReqest = getWithRetry(imgs[imgOfPageCount])
 
-                pageData['imgs'] = []
-                for img in pageHtml('.content__img'):
-                    pageData['imgs'].append(pq(img).attr('data-src'))
+                if imgReqest.status_code != 200:
+                    printLine('Error: image {}/{} of page {}/{} could not be downloaded ({}), stopping here. Run again later to continue.'.format(imgOfPageCount + 1, len(imgs), pageCount + pageOffset, len(data) + pageOffset, imgReqest.status_code))
+                    pageComplete = False
+                    break
 
-                    allImgCount += 1
+                imgPath = os.path.join(chapterPath + '.part', '{}.{}'.format(str(imgOfPageCount + 1).zfill(max(3, len(str(len(imgs))))), urlExt(imgs[imgOfPageCount])))
+                with open(imgPath, 'wb') as f:
+                    f.write(imgReqest.content)
 
-        # Download images
-        imgCount = 0
-        for pageCount, pageData in enumerate(data):
+                chapterBar.update(1)
 
-            for imgOfPageCount, img in enumerate(pageData['imgs']):
+            chapterBar.close()
 
-                # Check if the first image entry is the dummy text that indicates the page was unavailable when we tried to scrape it.
-                if pageData['imgs'][0] != "PageUnavailable":
-                    # If the entry isn't a dummy entry, go ahead and download the images it contains.
-                    with open(os.path.join(savePath, check_path('{} - {} - {} - {} - #{}.{}'.format(lead0(imgCount + imgOffset, allImgCount + imgOffset), lead0(pageCount + pageOffset, len(pageData) + pageOffset),
-                                                                                                    lead0(imgOfPageCount, len(pageData['imgs'])), pageData['title'], pageData['id'], img[img.rindex('.') + 1:]),
-                                                                fat=args.restrict_characters)), 'wb') as f:
-                        f.write(s.get(img).content)
+            if not pageComplete:
+                # Throw the half downloaded chapter away, the next run continues from this page
+                shutil.rmtree(chapterPath + '.part')
+                chapterCount -= 1
+                downloadIncomplete = True
+                break
 
-                    imgCount += 1
+            # Replaces a folder left by an earlier forced download of the same page
+            if os.path.isdir(chapterPath):
+                shutil.rmtree(chapterPath)
+            os.replace(chapterPath + '.part', chapterPath)
+            imgCount += len(imgs)
 
-                    printLine('Downloaded image {}/{} from page {}/{} ({}/{} images)...'.format(imgOfPageCount + 1, len(pageData['imgs']), pageCount + pageOffset, len(data) + pageOffset, imgCount + imgOffset, allImgCount + imgOffset), True)
-                else:
-                    # If the entry was a dummy entry, skip it and let the user know.
-                    printLine('Error: No images downloaded from page {}/{}.'.format(pageCount + pageOffset, len(data) + pageOffset), True)
+            seriesBar.set_postfix_str('{} imgs'.format(imgCount), refresh=False)
+            seriesBar.update(1)
+            if helperScriptActive and args.verbose:
+                printLine('~~Extra output~~ page {}/{}: {} images, imgCount: {}, pageCount: {}, pageOffset: {}'.format(pageCount + pageOffset, len(data) + pageOffset, len(imgs), imgCount, pageCount, pageOffset))
+        seriesBar.close()
 
-        if data != []:
-            # Tell the user how many images were succesfully downloaded from all the images found
-            printLine('Downloaded {} of {} images'.format(imgCount, allImgCount))
+        if chapterCount > 0 or downloadIncomplete:
+            printLine('Downloaded {} images in {} chapter{}{}'.format(imgCount, chapterCount, '' if chapterCount == 1 else 's',' ({} locked pages skipped)'.format(lockedCount) if lockedCount > 0 else ''))
         else:
             printLine('Nothing to do')
 
@@ -314,7 +398,7 @@ for urlCount, url in enumerate(args.url):
         for pageCount, pageData in enumerate(data):
             printLine('Downloaded page {}/{}...'.format(pageCount + 1, len(data)), True)
 
-            pagePq = pq(s.get(f'https://tapas.io/episode/{pageData["id"]}').content)
+            pagePq = pq(getWithRetry(f'https://tapas.io/episode/{pageData["id"]}', args.delay).content)
             pageTitle = pagePq('.viewer__header > .title').text()
 
             pageHtml = f'<h1>{pageTitle}</h1>'
@@ -344,13 +428,17 @@ for urlCount, url in enumerate(args.url):
         book.add_item(nav_css)
 
         # write to the file
-        epub.write_epub(os.path.join(os.path.dirname(savePath), check_path(f'{name}.epub', fat=args.restrict_characters)), book)
+        epub.write_epub(os.path.join(os.path.dirname(savePath), check_path(f'{name}.epub', fat=restrictCharacters)), book)
 
         # remove tmp folder
         for file in os.listdir(savePath):
             os.remove(os.path.join(savePath, file))
         os.removedirs(savePath)
 
-    
+
+# Exit code 3 lets the helper know not everything could be downloaded
+if downloadIncomplete:
+    sys.exit(3)
+
 if helperScriptActive:
     sys.exit(0)

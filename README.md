@@ -68,8 +68,50 @@ This is a downloader to download and update whole comics from https://tapas.io/.
                          Output directory where comics should be placed.
                          If left blank, the script folder will be used. 
  ```
- * The script will create an folder with the name and urlName (`name [urlName]`) of the comic in the current shell location (like git) and download all images of the comic into it.
+ * The script will create an folder with the name and urlName (`name [urlName]`) of the comic in the current shell location (like git) and download the images of every chapter into their own folder (`001 - Episode 1 - #id`, with `001.jpg`, `002.jpg`, ...).
  * If the script finds an folder with the name of the comic, it will only update, this can be disabled with `-f/--force`.
  * To get the verbose output use `-v/--verbose`.
  * To specify an base output path use `-o/--output-dir \desired\path` (If not specified, files and folders will be created where the script was run.)
  * On some file systems (expecialy Windows ones) some characters are unsupportet, if you run into problems with that use the -c, --restrict-characters option
+
+
+## Helper script (`tdl-helper.py`)
+`tdl-helper.py` keeps track of the series you follow in `database.json` and packages comics as one cbz file per chapter (`Ch001 - Episode 1.cbz`, ...).
+Settings are in `config.json` (created on the first run). Set `"outputFormat"` to `"folders"` to get one folder of images per chapter instead.
+ ```
+ python tdl-helper.py add URL/name [URL/name ...]   # track and download series
+ python tdl-helper.py add -i links.txt              # one URL/name per line, lines starting with '#' are skipped
+ python tdl-helper.py update [--force]              # download new chapters of everything tracked (once every 24 hours unless forced)
+ python tdl-helper.py check                         # show how many new chapters there are, without downloading
+ python tdl-helper.py list                          # table of the tracked series
+ python tdl-helper.py show URL/name [--metadata]    # details of a series (and its MangaUpdates metadata)
+ python tdl-helper.py remove URL/name               # stop tracking (files are kept)
+ ```
+ * `--format cbz|folders` overrides the config for one run.
+ * Set `"useCookies": true` in the config to use `cookies.txt` (needed for chapters you have unlocked).
+ * Locked chapters are skipped and picked up once they are free or unlocked.
+
+### Metadata from MangaUpdates (`tdl-metadata.py`)
+When the helper downloads a series it looks it up on https://www.mangaupdates.com and puts the summary, year, writers/artists, genres, tags and the MangaUpdates link in the `ComicInfo.xml` of every cbz.
+It rates how sure it is about the match:
+ * **high**: the MangaUpdates entry links to the Tapas series, or the title and the creator both match
+ * **medium**: the title (or one of the alternative titles) matches exactly
+ * **low / none**: you are asked if the best guess is right. Answer `y`, `n` (then give the 7-character id from the MangaUpdates url, e.g. `gzipquz` in `mangaupdates.com/series/gzipquz/...`) or `s` to not fetch metadata for that series.
+
+High and medium matches are used without asking. The result is saved in `database.json`, so a series is only looked up once.
+ ```
+ python tdl-helper.py metadata [URL/name ...]                # look up series without metadata (or with an unanswered question)
+ python tdl-helper.py metadata URL/name --refresh            # look it up again
+ python tdl-helper.py metadata URL/name --id gzipquz         # use this MangaUpdates series
+ python tdl-helper.py metadata URL/name --skip               # don't fetch metadata for it
+ python tdl-metadata.py "Title" [--author NAME] [--tapas-url URL/name] [--novel] [--json]   # just search, without the helper
+ ```
+
+### Browsing the database (`tdl-database.py`)
+All the reading and writing of `database.json` is done by `tdl-database.py`. Run it on its own to browse the tracked series:
+ ```
+ python tdl-database.py [--data-dir PATH]
+ ```
+ * Pick a series by its number to see its details (creators, chapters, last episode, Tapas summary and genres).
+ * From there `m` shows its MangaUpdates metadata (or why there is none), `r` stops tracking it (asks first, downloaded files are kept) and `b` goes back.
+ * `f` filters the list by name, `q` quits.

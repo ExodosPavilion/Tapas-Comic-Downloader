@@ -1,8 +1,9 @@
 {
     "persistCharRestriction": false,
-    "persistVerbose": true,
-    "useCookies": false,
+    "persistVerbose": false,
+    "useCookies": true,
     "cookieTxtLocation": "cookies.txt",
     "changeOutput": true,
-    "outputLocation": "DL-Dir"
+    "outputLocation": "DL-Dir",
+    "outputFormat": "cbz"
 }

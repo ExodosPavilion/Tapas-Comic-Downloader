@@ -47,4 +47,62 @@ The versions are numbered as follows: x.y.z
 - v.0.1.6
 	- Fixed a spelling mistake
 		- I noticed that the config file had a variable name that was misspelled so I changed it and updated the config file
- 
+- v.0.2.0
+	- Finished the helper script
+		- Comics are packaged as one cbz file per chapter by default (with a ComicInfo.xml for comic readers that includes the author), or one folder per chapter
+		- Added the add, update, check, list and remove commands, and reading links from a file
+		- The last downloaded page is saved in the database so updates only download new chapters
+		- Fixed the bugs in the database functions and the update check
+	- Fixed tapas-dl to work with the current site
+		- Tapas now only gives 20 episodes per request, so the episode list is loaded page by page
+		- Page titles are taken from the episode list since the old selector stopped working
+		- Image extensions ignore the new token at the end of image urls (it broke file names on Windows)
+		- Locked episodes are skipped, before this an update with only locked episodes left was detected as a novel and deleted the comic folder
+		- Added -a/--after-id so the helper can tell it where to continue from
+- v.0.3.0
+	- Added the metadata script (tdl-metadata.py)
+		- Searches mangaupdates for a series and rates how confident the match is (Tapas link, title, alternative titles, author, publisher)
+		- Can be run on its own or used by the helper
+	- The helper gets the metadata of every series it downloads
+		- High and medium confidence matches are used automatically, for low confidence ones it asks (yes / give the 7-character id / skip)
+		- The metadata is written to the ComicInfo.xml of the cbz files, existing cbz files are updated when it changes
+		- The Web field of ComicInfo.xml is now the mangaupdates link instead of the tapas link
+		- Added the metadata command
+		- The helper now saves the real tapas title of a series
+- v.0.3.1
+	- Fixed tapas-dl failing on long series
+		- Characters Windows doesn't allow in file names (like '?') are now always removed on Windows
+		- Each page is only requested once, with a delay between requests (-d/--delay, 3 seconds by default) since Tapas blocks you for a while when the requests come too fast
+		- When Tapas does block (403/429) it waits and tries again, and expired image links are fetched again
+		- If a page still can't be downloaded it stops there (exit code 3) instead of skipping it, so the next run continues from that page
+		- Images are saved as .part files until the whole page is downloaded, so a half downloaded page is never packaged
+	- The helper no longer says the database is missing whenever tapas-dl crashes
+	- ComicInfo.xml gets the real episode titles from the tapas episode list
+		- The titles in the file names are missing the characters Windows doesn't allow, the cbz file names still use those
+- v.0.3.2
+	- Progress bars instead of a line for every page (needs tqdm, added to requirenments.txt)
+		- A bar while the pages are scanned, then a bar for the whole download (with the chapter it is on) and one for the current chapter
+		- Errors and messages are printed above the bars instead of breaking them
+	- The extra output of -e is only shown with -v now
+	- Fixed the terminal width on Windows, it fell back to 200 columns which made every line wrap
+- v.0.3.3
+	- Images are downloaded right after their page is loaded, so the image links (which expire after about an hour) can't go stale on long series
+		- The separate scan of all pages is gone, the download bar now counts chapters
+		- An expired link is fetched again right away instead of waiting like when Tapas blocks requests
+	- tapas-dl downloads every chapter into its own folder (`001 - Episode 1 - #id`, images `001.jpg`, ...) instead of all images in the series folder
+		- A chapter is downloaded into a .part folder that is only renamed once it is complete
+		- The helper packages these folders and still handles images from older versions
+	- The folders output format also gets a ComicInfo.xml in every chapter folder (keeps the episode id and the metadata)
+	- `update` now runs once every 24 hours instead of once per calendar day
+	- The helper reads the series info from the Tapas info page (`/info`): summary, genres and all creators (it only found one before)
+		- ComicInfo.xml uses them when there is no MangaUpdates metadata (skipped or not found), or when MangaUpdates has no summary/genres
+		- Series added before this get the info once on their next update, and their cbz files are updated
+		- Skipping the metadata of a series that had MangaUpdates metadata now updates its cbz files to the tapas info
+- v.0.4.0
+	- Added the database handler script (`tdl-database.py`)
+		- It does all the reading and writing of database.json, the helper uses it instead of its own database functions
+		- Run on its own it starts an interactive session: list the tracked series, look at the details and the MangaUpdates metadata of one, or stop tracking it
+	- `tdl-helper.py list` shows a table, and the new `tdl-helper.py show URL/name [--metadata]` shows the details of a series
+	- Links without the `https://` (e.g. `tapas.io/series/name`) work now
+		- They got the whole link as their url name, so the helper couldn't find the download folder and never packaged the chapters
+		- Entries added like that are fixed when the database is loaded, their downloaded chapters get packaged on the next update
